@@ -1,0 +1,8 @@
+[
+  {"vehicle_id": "KA09AB1234", "name": "Demo Scooter A (48V 30Ah Li-ion)",
+   "chemistry": "li-ion", "series_cells": 13, "capacity_ah": 30, "max_current_a": 60, "device_key": "demo-key-1"},
+  {"vehicle_id": "KA09CD5678", "name": "Demo Scooter B (64V 20Ah LiFePO4)",
+   "chemistry": "lifepo4", "series_cells": 20, "capacity_ah": 20, "max_current_a": 50, "device_key": "demo-key-2"},
+  {"vehicle_id": "BENCH-001", "name": "Bench test pack (24V 2Ah Li-ion, ESP32 + INA219)",
+   "chemistry": "li-ion", "series_cells": 6, "capacity_ah": 2, "max_current_a": 3, "device_key": "bench-key"}
+]

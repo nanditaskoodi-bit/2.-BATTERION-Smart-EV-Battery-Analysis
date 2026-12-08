@@ -1,0 +1,563 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Batterion 3D Twin</title>
+<style>
+  html,body{margin:0;height:100%;background:#0f1419;color:#e6edf3;font-family:system-ui,sans-serif;overflow:hidden}
+  #hud{position:fixed;left:16px;top:14px;font-size:14px}
+  #status{font-size:26px;font-weight:700} .NORMAL{color:#2ecc71} .ABNORMAL{color:#ff4d4f}
+  #msg{margin-top:6px;color:#ff4d4f;max-width:340px}
+  #keys{position:fixed;left:16px;bottom:14px;font-size:13px;color:#8b98a5}
+  #keys button{background:#223041;color:#e6edf3;border:1px solid #2a3542;border-radius:6px;padding:6px 10px;margin-right:6px;cursor:pointer}
+  #photo{display:none;position:fixed;left:50%;top:52%;transform:translate(-50%,-50%);max-width:70vw;max-height:62vh;border-radius:14px;border:3px solid #2ecc71;box-shadow:0 0 40px #2ecc71;transition:all .4s}
+  #photo.ABNORMAL{border-color:#ff4d4f;box-shadow:0 0 60px #ff4d4f;animation:pulse 1s infinite}
+  @keyframes pulse{50%{box-shadow:0 0 15px #ff4d4f}}
+  #tools button{background:#223041;color:#e6edf3;border:1px solid #2a3542;border-radius:6px;padding:7px 12px;cursor:pointer}
+  #tools button.on{background:#1f5e3a;border-color:#2ecc71}
+  #tools{position:fixed;right:16px;top:14px;z-index:3;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:60vw}
+  #tags{position:fixed;inset:0;pointer-events:none;z-index:1;overflow:hidden}
+  #leads{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:1}
+  .tag{position:absolute;left:0;top:0;transform:translate(-50%,-50%);background:rgba(10,18,32,.9);border:1.5px solid #3da0ff;border-radius:10px;padding:5px 12px;text-align:center;box-shadow:0 0 14px rgba(61,160,255,.45);white-space:nowrap;font:600 13px system-ui;color:#fff}
+  .tag small{display:block;font-weight:400;font-size:11px;color:#9fc4e8;min-height:13px}
+</style></head><body>
+<div id="hud"><div id="status">Enter details and click Check</div><div id="nums"></div><div id="msg"></div></div>
+<div id="keys">
+  <b>Enter battery details</b><br>
+  <label>Voltage (V) <input id="in_v" type="number" step="0.1" value="50"></label>
+  <label>Current (A) <input id="in_i" type="number" step="0.1" value="20"></label>
+  <label>Temperature (°C) <input id="in_t" type="number" step="0.1" value="35"></label>
+  <button id="check">Check battery</button>
+</div>
+
+<svg id="leads"></svg><div id="tags"></div>
+<div id="tools"><button id="m_cut" class="on">Cutaway</button><button id="m_sealed">Sealed case</button><button id="m_exp">Exploded</button><button id="m_lab" class="on">Labels</button><button id="m_flow" class="on">Flow</button><button id="v_iso">3D</button><button id="v_top">Top</button><button id="v_bot">Bottom</button><button id="v_front">Front</button><button id="v_side">Side</button><button id="m_reset">Reset view</button></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+/* ---- checks (all in JavaScript) ---- */
+let status = "NORMAL", prevT = null, hist = [];
+const LIMITS = { vMin: 42, vMax: 55, iMax: 60, tMax: 55 };   // change for your battery
+function analyse(v, i, t) {
+  const x = [];
+  const change = prevT === null ? 0 : Math.max(0, t - prevT); prevT = t;
+  if (v < LIMITS.vMin) x.push("Voltage too low");
+  if (v > LIMITS.vMax) x.push("Voltage too high");
+  if (i > LIMITS.iMax) x.push("Current too high");
+  if (t > LIMITS.tMax) x.push("Temperature too high");
+  if (change > 1.5)    x.push("Heating too fast");
+  return x;
+}
+function show(status_, v, i, t, reasons) {
+  status = status_;
+  window.PACK_DATA = { voltage: v, current: i, temperature: t, series: 13, limits: { v_min: LIMITS.vMin, v_max: LIMITS.vMax, i_max: LIMITS.iMax, t_max: LIMITS.tMax, cell_min: 3.0, cell_max: 4.25, cell_gap: 0.1 } };
+  document.getElementById("status").textContent = status;
+  document.getElementById("status").className = status;
+  document.getElementById("nums").textContent = `${v.toFixed(1)} V · ${i.toFixed(1)} A · ${t.toFixed(1)} °C`;
+  document.getElementById("msg").style.color = reasons.length ? "#ff4d4f" : "#2ecc71";
+  document.getElementById("msg").textContent = reasons.length ? "⚠ ALERT: " + reasons.join(" • ") : "Battery behaviour is normal.";
+}
+
+document.getElementById("check").onclick = () => {
+  const v = +document.getElementById("in_v").value, i = +document.getElementById("in_i").value, t = +document.getElementById("in_t").value;
+  const reasons = analyse(v, i, t);
+  show(reasons.length ? "ABNORMAL" : "NORMAL", v, i, t, reasons);
+};
+
+/* ========== 3D battery pack: cutaway model + sealed case (all built with Three.js code, no image used) ========== */
+if (typeof $ === "undefined") window.$ = id => document.getElementById(id);   // twin_only has no $ helper
+const C = hex => new THREE.Color(hex).convertSRGBToLinear();     // pick colours the way they look on screen
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x)), lerp = (a, b, t) => a + (b - a) * t;
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 100);
+const rend = new THREE.WebGLRenderer({ antialias: true });
+rend.setPixelRatio(Math.min(devicePixelRatio, 2));
+rend.setSize(innerWidth, innerHeight); rend.setClearColor(0x0f1419);
+rend.outputEncoding = THREE.sRGBEncoding; rend.toneMapping = THREE.ACESFilmicToneMapping; rend.toneMappingExposure = 0.95;
+document.body.appendChild(rend.domElement);
+
+// reflections: a small studio of bright panels so the metal looks like metal
+const envScene = new THREE.Scene(); envScene.background = new THREE.Color(0x0c0f13);
+function panel(w, h, x, y, z, k, tint) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: tint || 0xffffff, side: THREE.DoubleSide }));
+  m.material.color.multiplyScalar(k); m.position.set(x, y, z); m.lookAt(0, 0, 0); envScene.add(m);
+}
+panel(16, 7, 0, 10, 0, 3.2); panel(4, 12, -10, 3, 3, 3); panel(4, 12, 10, 3, -3, 2.6); panel(14, 3, 0, 2, -11, 3); panel(14, 2, 0, -1, 11, 1.0, 0x9aa0a8);
+scene.environment = new THREE.PMREMGenerator(rend).fromScene(envScene, 0.03).texture;
+scene.add(new THREE.AmbientLight(0xffffff, 0.3));
+const key = new THREE.DirectionalLight(0xffffff, 0.75); key.position.set(4, 8, 6); scene.add(key);
+const fill = new THREE.DirectionalLight(0x9cc4ff, 0.22); fill.position.set(-6, 3, 4); scene.add(fill);
+
+// ---------- shared materials ----------
+const alu = new THREE.MeshStandardMaterial({ color: 0xb9bfc7, metalness: 1, roughness: 0.34 });
+const polished = new THREE.MeshStandardMaterial({ color: 0xd2d6db, metalness: 1, roughness: 0.22 });
+const steel = new THREE.MeshStandardMaterial({ color: 0x6f757d, metalness: 1, roughness: 0.4 });
+const plastic = new THREE.MeshStandardMaterial({ color: 0x15191e, metalness: 0.1, roughness: 0.6 });
+const glowMat = new THREE.MeshBasicMaterial({ color: 0x2ecc71 });      // changes with status
+const copper = new THREE.MeshStandardMaterial({ color: C(0xe0691c), metalness: 0.85, roughness: 0.38, envMapIntensity: 0.7 });
+const cableMat = new THREE.MeshStandardMaterial({ color: C(0xf26a0f), metalness: 0.05, roughness: 0.55, envMapIntensity: 0.25 });
+const ivory = new THREE.MeshStandardMaterial({ color: C(0xe6dfc4), metalness: 0, roughness: 0.6, envMapIntensity: 0.35 });
+const glass = new THREE.MeshBasicMaterial({ color: 0x8fc4ff, transparent: true, opacity: 0.07, side: THREE.DoubleSide, depthWrite: false });
+const white = new THREE.MeshStandardMaterial({ color: C(0xdfe3e8), metalness: 0, roughness: 0.55, envMapIntensity: 0.4 });
+function mk(geo, mat, x, y, z, parent) { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); parent.add(m); return m; }
+function G(parent) { const g = new THREE.Group(); (parent || scene).add(g); return g; }
+
+function roundedRect(w, h, r) {
+  const s = new THREE.Shape();
+  s.moveTo(-w / 2 + r, -h / 2); s.lineTo(w / 2 - r, -h / 2); s.absarc(w / 2 - r, -h / 2 + r, r, -Math.PI / 2, 0);
+  s.lineTo(w / 2, h / 2 - r); s.absarc(w / 2 - r, h / 2 - r, r, 0, Math.PI / 2);
+  s.lineTo(-w / 2 + r, h / 2); s.absarc(-w / 2 + r, h / 2 - r, r, Math.PI / 2, Math.PI);
+  s.lineTo(-w / 2, -h / 2 + r); s.absarc(-w / 2 + r, -h / 2 + r, r, Math.PI, 1.5 * Math.PI);
+  return s;
+}
+function frameGeo(wo, ho, ro, wi, hi, depth) {            // flat rounded frame, stands up from y=0 to y=depth
+  const s = roundedRect(wo, ho, ro), h = new THREE.Path();
+  h.moveTo(-wi / 2, -hi / 2); h.lineTo(wi / 2, -hi / 2); h.lineTo(wi / 2, hi / 2); h.lineTo(-wi / 2, hi / 2); h.lineTo(-wi / 2, -hi / 2);
+  s.holes.push(h);
+  const g = new THREE.ExtrudeGeometry(s, { depth, bevelEnabled: false, curveSegments: 16 }); g.rotateX(-Math.PI / 2); return g;
+}
+function plateGeo(w, d, r, thick) {                         // rounded slab, y from 0 to thick
+  const g = new THREE.ExtrudeGeometry(roundedRect(w, d, r), { depth: thick, bevelEnabled: true, bevelThickness: 0.02, bevelSize: 0.02, bevelSegments: 3, curveSegments: 16 });
+  g.rotateX(-Math.PI / 2); return g;
+}
+function cellGeo(Dc, H, t) {                                // prismatic cell: rounded, thickness t along x, spans y 0..H
+  const b = 0.025;
+  const g = new THREE.ExtrudeGeometry(roundedRect(Dc - 2 * b, H - 2 * b, 0.1), { depth: t - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 3, curveSegments: 10 });
+  g.rotateY(-Math.PI / 2); g.translate(t / 2 - b, H / 2, 0); return g;
+}
+function filletPath(pts, r) {                               // straight pipe segments with rounded corners
+  const path = new THREE.CurvePath(); let prev = pts[0].clone();
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = pts[i - 1], b = pts[i], c = pts[i + 1];
+    const d1 = b.clone().sub(a).normalize(), d2 = c.clone().sub(b).normalize();
+    const rr = Math.min(r, a.distanceTo(b) / 2, b.distanceTo(c) / 2);
+    const p1 = b.clone().addScaledVector(d1, -rr), p2 = b.clone().addScaledVector(d2, rr);
+    path.add(new THREE.LineCurve3(prev, p1)); path.add(new THREE.QuadraticBezierCurve3(p1, b.clone(), p2)); prev = p2;
+  }
+  path.add(new THREE.LineCurve3(prev, pts[pts.length - 1])); return path;
+}
+function disposeTree(g) { g.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material && o.material.userData.own) o.material.dispose(); }); }
+
+// soft glow sprite used by the flowing particles
+const glowTex = (() => { const c = document.createElement("canvas"); c.width = c.height = 64; const x = c.getContext("2d");
+  const g = x.createRadialGradient(32, 32, 0, 32, 32, 32); g.addColorStop(0, "rgba(255,255,255,1)"); g.addColorStop(.35, "rgba(255,255,255,.6)"); g.addColorStop(1, "rgba(255,255,255,0)");
+  x.fillStyle = g; x.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c); })();
+function signSprite(ch, col) {
+  const c = document.createElement("canvas"); c.width = c.height = 128; const x = c.getContext("2d");
+  x.fillStyle = "#0b0f14"; x.beginPath(); x.arc(64, 64, 56, 0, 7); x.fill(); x.strokeStyle = col; x.lineWidth = 9; x.stroke();
+  x.fillStyle = col; x.font = "bold 90px sans-serif"; x.textAlign = "center"; x.textBaseline = "middle"; x.fillText(ch, 64, 70);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true })); s.scale.set(0.26, 0.26, 1); return s;
+}
+
+/* ==================================================================
+   VIEW 1 : SEALED CASE (the original silver aluminium pack)
+   ================================================================== */
+const sealed = G();
+const addS = (geo, mat, x, y, z) => mk(geo, mat, x, y, z, sealed);
+const bodyGeo = new THREE.ExtrudeGeometry(roundedRect(5.2, 2.4, 0.3), { depth: 1.1, bevelEnabled: true, bevelThickness: 0.06, bevelSize: 0.06, bevelSegments: 5, curveSegments: 24 });
+bodyGeo.center(); bodyGeo.rotateX(-Math.PI / 2);
+addS(bodyGeo, alu, 0, 0, 0);
+const TOP = 0.61, FRONT = 1.26;
+for (let k = 0; k < 14; k++) [FRONT, -FRONT].forEach(z => addS(new THREE.BoxGeometry(0.035, 0.7, 0.02), steel, -2.15 + k * 0.33, 0.02, z));
+[0.93, -0.93].forEach(z => addS(new THREE.BoxGeometry(4.0, 0.035, 0.1), polished, 0, TOP + 0.01, z));
+[[-2.35, -1.05], [2.35, -1.05], [-2.35, 1.05], [2.35, 1.05]].forEach(([x, z]) => {
+  addS(new THREE.CylinderGeometry(0.09, 0.09, 0.04, 24), steel, x, TOP + 0.015, z);
+  addS(new THREE.BoxGeometry(0.12, 0.012, 0.02), plastic, x, TOP + 0.04, z);
+});
+// top label (drawn on a canvas): brand, specs, live status, barcode
+const labelCv = document.createElement("canvas"); labelCv.width = 1024; labelCv.height = 450;
+const labelTex = new THREE.CanvasTexture(labelCv); labelTex.encoding = THREE.sRGBEncoding; labelTex.anisotropy = 8;
+addS(new THREE.BoxGeometry(3.5, 0.01, 1.58), plastic, 0, TOP + 0.003, 0);
+const label = addS(new THREE.PlaneGeometry(3.4, 1.5), new THREE.MeshBasicMaterial({ map: labelTex }), 0, TOP + 0.012, 0);
+label.rotation.x = -Math.PI / 2;
+let lastLabel = "";
+function drawLabel(word, color) {
+  const c = labelCv.getContext("2d"), W = 1024, H = 450, I = (window.PACK_DATA || {}).info || {}, Lm = (window.PACK_DATA || {}).limits || {};
+  const big = I.capacity_kwh ? I.capacity_kwh + " kWh" : "48V  30Ah", chem = I.chemistry === "lifepo4" ? "LIFEPO4" : "LITHIUM-ION";
+  const l3 = "DISCHARGE MAX " + (Lm.i_max || 60) + "A   |   CHARGE 0-45°C", l4 = I.vehicle_id ? ("REG " + I.vehicle_id + (I.battery_serial ? "  ·  BATT " + I.battery_serial : "")).slice(0, 44) : "DO NOT OPEN • KEEP AWAY FROM FIRE";
+  c.fillStyle = "#12171d"; c.fillRect(0, 0, W, H);
+  c.fillStyle = "#c9d1d9"; c.font = "bold 78px sans-serif"; c.textBaseline = "alphabetic"; c.fillText("BATTERION", 40, 100);
+  c.fillStyle = "#8b98a5"; c.font = "30px sans-serif"; c.fillText(chem + " BATTERY PACK", 44, 148);
+  c.fillStyle = "#c9d1d9"; c.font = "bold 64px sans-serif"; c.fillText(big, 40, 250);
+  c.fillStyle = "#8b98a5"; c.font = "26px sans-serif";
+  c.fillText(l3, 44, 300); c.fillText(l4, 44, 340);
+  c.fillStyle = color; c.font = "bold 62px sans-serif"; c.textAlign = "right"; c.fillText(word, W - 40, 100); c.textAlign = "left";
+  c.fillStyle = "#c9d1d9";
+  for (let x = 44, i = 0; x < 560; i++) { const w = 3 + ((i * 7) % 5); c.fillRect(x, 372, w, 56); x += w + 3 + ((i * 3) % 4); }
+  c.strokeStyle = color; c.lineWidth = 6; c.beginPath(); c.arc(W - 90, H - 80, 38, 0, 7); c.stroke();
+  c.fillStyle = color; c.beginPath(); c.arc(W - 90, H - 80, 22, 0, 7); c.fill();
+  labelTex.needsUpdate = true;
+}
+addS(new THREE.BoxGeometry(0.24, 0.85, 1.7), plastic, -2.74, 0, 0);
+addS(new THREE.BoxGeometry(0.03, 0.14, 0.7), glowMat, -2.87, 0.15, 0);
+addS(new THREE.CylinderGeometry(0.07, 0.07, 0.04, 20), steel, -2.87, -0.2, 0).rotation.z = Math.PI / 2;
+addS(new THREE.BoxGeometry(0.34, 0.85, 1.7), plastic, 2.79, 0, 0);
+[[0.4, 0xc0392b], [-0.4, 0x262b31]].forEach(([z, c]) => {
+  const sock = addS(new THREE.CylinderGeometry(0.22, 0.22, 0.16, 32), new THREE.MeshStandardMaterial({ color: c, metalness: 0.3, roughness: 0.5 }), 3.02, 0, z);
+  sock.rotation.z = Math.PI / 2;
+  const hole = addS(new THREE.CylinderGeometry(0.11, 0.11, 0.18, 24), new THREE.MeshBasicMaterial({ color: 0x050607 }), 3.03, 0, z);
+  hole.rotation.z = Math.PI / 2;
+});
+addS(new THREE.BoxGeometry(0.02, 0.3, 0.9), steel, 2.97, 0.3, 0);
+addS(new THREE.BoxGeometry(2.6, 0.05, 0.02), glowMat, 0, -0.42, FRONT + 0.012);
+
+/* ==================================================================
+   VIEW 2 : CUTAWAY (cells, separators, busbars, BMS, cooling, HV output, housing)
+   Built from the battery's real series-cell count, so it changes with the vehicle you pick.
+   ================================================================== */
+const cut = G(); cut.position.y = -0.5;
+let built = null, curN = 0;
+const CAP_TOP = 1.10, BAR_Y = 1.2;
+
+function pcbTexture(n) {
+  const W = 1024, Hh = 640, c = document.createElement("canvas"); c.width = W; c.height = Hh; const g = c.getContext("2d");
+  g.fillStyle = "#0e6a34"; g.fillRect(0, 0, W, Hh);
+  let s = 11; const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+  g.strokeStyle = "#15a04c"; g.lineWidth = 5; g.lineCap = "round"; g.lineJoin = "round";
+  for (let i = 0; i < 80; i++) { let x = rnd() * W, y = rnd() * Hh; g.beginPath(); g.moveTo(x, y);
+    for (let j = 0, m = 2 + Math.floor(rnd() * 3); j < m; j++) { if (j % 2 === 0) x += (rnd() - .5) * 320; else y += (rnd() - .5) * 240; g.lineTo(x, y); } g.stroke(); }
+  g.fillStyle = "#d8b24a"; for (let i = 0; i < 26; i++) g.fillRect(36 + i * 37, Hh - 62, 16, 34);
+  for (let i = 0; i < 12; i++) { g.beginPath(); g.arc(60 + i * 80, 40 + (i % 2) * 14, 7, 0, 7); g.fill(); }
+  [[40, 40], [W - 40, 40], [40, Hh - 40], [W - 40, Hh - 40]].forEach(([x, y]) => { g.fillStyle = "#d8b24a"; g.beginPath(); g.arc(x, y, 20, 0, 7); g.fill(); g.fillStyle = "#06311a"; g.beginPath(); g.arc(x, y, 10, 0, 7); g.fill(); });
+  g.fillStyle = "#f2f2f2"; g.font = "bold 56px sans-serif"; g.fillText("BATTERION BMS", 80, 120);
+  g.font = "30px sans-serif"; g.fillText(n + "S  PROTECTION & BALANCING BOARD", 82, 170);
+  g.strokeStyle = "#f2f2f2"; g.lineWidth = 4; g.strokeRect(14, 14, W - 28, Hh - 28);
+  const t = new THREE.CanvasTexture(c); t.encoding = THREE.sRGBEncoding; t.anisotropy = 8; return t;
+}
+
+function build(n) {
+  if (built) { cut.remove(built.root); disposeTree(built.root); }
+  const root = G(cut), gHouse = G(root), gCool = G(root), gCells = G(root), gSep = G(root), gBus = G(root), gBMS = G(root);
+  const rows = n > 8 ? 2 : 1, perRow = Math.ceil(n / rows);
+  const pitch = Math.min(0.8, 5.2 / perRow), cellT = pitch * 0.8, Dc = rows === 1 ? 1.5 : 1.25, H = 1.0, gapZ = 0.24;
+  const innerD = rows * Dc + (rows - 1) * gapZ, margin = 0.35;
+  const Lc = perRow * pitch, Lh = Lc + 2 * margin, Wh = innerD + 2 * margin, Hw = 1.02;
+  const x0 = -Lc / 2, rowZ = r => rows === 1 ? 0 : (r === 0 ? -1 : 1) * (Dc / 2 + gapZ / 2), tOff = Dc * 0.3;
+  const cnt2 = n - perRow;
+
+  // where each cell sits, and which side its + terminal is on (so busbars always join + to the next cell's -)
+  const cells = [];
+  for (let k = 0; k < n; k++) {
+    const row = k < perRow ? 0 : 1, col = row === 0 ? k : perRow - 1 - (k - perRow);
+    const s = row === 0 ? ((perRow - 1 - k) % 2 === 0 ? 1 : -1) : ((k - perRow) % 2 === 0 ? 1 : -1);
+    const x = x0 + pitch * (col + 0.5), z = rowZ(row);
+    cells.push({ k, row, col, x, z, s, pos: new THREE.Vector3(x, CAP_TOP, z + s * tOff), neg: new THREE.Vector3(x, CAP_TOP, z - s * tOff) });
+  }
+
+  /* --- cells + terminals --- */
+  const cg = cellGeo(Dc, H, cellT), mats = [];
+  cells.forEach(c => {
+    const m = new THREE.MeshPhysicalMaterial({ color: C(0x1f5cff), metalness: 0.1, roughness: 0.45, clearcoat: 0.25, clearcoatRoughness: 0.4, envMapIntensity: 0.18, emissive: 0x000000 });
+    m.userData.own = true; mats.push(m);
+    mk(cg, m, c.x, 0.05, c.z, gCells);
+    mk(new THREE.BoxGeometry(cellT * 0.92, 0.05, Dc * 0.9), polished, c.x, 0.05 + H + 0.025, c.z, gCells);
+    [[c.pos, 0xc0392b], [c.neg, 0x262b31]].forEach(([p, col]) => {
+      mk(new THREE.CylinderGeometry(0.075, 0.075, 0.08, 20), steel, p.x, CAP_TOP + 0.04, p.z, gCells);
+      mk(new THREE.CylinderGeometry(0.095, 0.095, 0.012, 20), new THREE.MeshStandardMaterial({ color: col, roughness: 0.5 }), p.x, CAP_TOP + 0.006, p.z, gCells);
+    });
+  });
+  const beacons = cells.map(c => { const sp = signSprite("!", "#ff4d4f"); sp.material.depthTest = false; sp.renderOrder = 10; sp.position.set(c.x, 2.15, c.z); sp.visible = false; gCells.add(sp); return sp; });
+  // thin white side-stripe so the cells read as individual cans
+  cells.forEach(c => mk(new THREE.BoxGeometry(cellT * 1.005, 0.07, Dc * 1.002), white, c.x, 0.05 + H * 0.5, c.z, gCells));
+
+  /* --- separators (insulation layer) between every cell and at both ends of each row --- */
+  [[0, perRow - 1, 0], rows === 2 ? [perRow - cnt2, perRow - 1, 1] : null].filter(Boolean).forEach(([c0, c1, r]) => {
+    for (let c = c0; c <= c1 + 1; c++) mk(new THREE.BoxGeometry(0.03, H + 0.05, Dc + 0.07), ivory, x0 + pitch * c, 0.05 + H / 2, rowZ(r), gSep);
+  });
+
+  /* --- busbars (copper) joining cells in series + the current path used by the flowing particles --- */
+  const path = [cells[0].neg.clone()];
+  const bars = [];
+  const bar = (A, B, thick, wid) => {
+    const dx = B.x - A.x, dz = B.z - A.z, len = Math.hypot(dx, dz) + 0.22;
+    const m = mk(new THREE.BoxGeometry(len, thick, wid), copper, (A.x + B.x) / 2, BAR_Y, (A.z + B.z) / 2, gBus);
+    m.rotation.y = -Math.atan2(dz, dx); return m;
+  };
+  cells.forEach((c, k) => {
+    path.push(c.pos.clone());
+    if (k < n - 1) { bars.push(bar(c.pos, cells[k + 1].neg, 0.035, 0.17)); path.push(cells[k + 1].neg.clone()); }
+    [c.pos, c.neg].forEach(p => mk(new THREE.CylinderGeometry(0.06, 0.06, 0.03, 6), steel, p.x, BAR_Y + 0.03, p.z, gBus));
+  });
+  const packNeg = cells[0].neg, packPos = cells[n - 1].pos;
+  const sNeg = signSprite("−", "#9fb4c8"), sPos = signSprite("+", "#ff4d4f");
+  sNeg.position.set(packNeg.x, BAR_Y + 0.28, packNeg.z); sPos.position.set(packPos.x, BAR_Y + 0.28, packPos.z); gBus.add(sNeg, sPos);
+
+  // current-flow path (y raised a little above the bars) with running length table
+  const flow = path.map(p => new THREE.Vector3(p.x, BAR_Y + 0.05, p.z)), cum = [0];
+  for (let i = 1; i < flow.length; i++) cum.push(cum[i - 1] + flow[i].distanceTo(flow[i - 1]));
+  const flowLen = cum[cum.length - 1], nFlow = clamp(Math.round(flowLen / 0.2), 12, 300);
+  const flowGeo = new THREE.BufferGeometry(); flowGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(nFlow * 3), 3));
+  const flowMat = new THREE.PointsMaterial({ size: 0.16, map: glowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0xffb347 }); flowMat.userData.own = true;
+  const flowPts = new THREE.Points(flowGeo, flowMat); flowPts.frustumCulled = false; gBus.add(flowPts);
+
+  /* --- BMS board, standoffs, parts and sense-wire harness --- */
+  const bx = Math.min(Lc * 0.4, 2.3), bz = rows === 1 ? 1.2 : innerD * 0.8, bxc = x0 + bx / 2 + 0.12, BY = 1.58;
+  const board = G(gBMS); board.position.set(bxc, BY, 0);
+  const boardMat = new THREE.MeshStandardMaterial({ color: C(0x0a4d26), roughness: 0.6 });
+  mk(new THREE.BoxGeometry(bx, 0.06, bz), boardMat, 0, 0, 0, board);
+  const topTex = new THREE.MeshStandardMaterial({ map: pcbTexture(n), roughness: 0.45, metalness: 0.1 }); topTex.userData.own = true;
+  const tp = mk(new THREE.PlaneGeometry(bx, bz), topTex, 0, 0.032, 0, board); tp.rotation.x = -Math.PI / 2;
+  const P = (w, h, d, mat, u, v, y) => mk(new THREE.BoxGeometry(w, h, d), mat, u * bx, 0.03 + h / 2 + (y || 0), v * bz, board);
+  P(0.34, 0.06, 0.34, plastic, -0.12, -0.05);                        // main controller chip
+  P(0.2, 0.05, 0.2, plastic, 0.18, -0.2); P(0.2, 0.05, 0.2, plastic, 0.2, 0.12);
+  for (let i = 0; i < 5; i++) mk(new THREE.CylinderGeometry(0.05, 0.05, 0.11, 16), i % 2 ? polished : plastic, (-0.38 + i * 0.1) * bx, 0.03 + 0.055, 0.28 * bz, board);
+  for (let i = 0; i < 4; i++) { P(0.15, 0.05, 0.13, plastic, -0.36 + i * 0.07, -0.33); P(0.15, 0.012, 0.05, polished, -0.36 + i * 0.07, -0.33 - 0.12, 0.0); }
+  P(0.22, 0.05, 0.08, copper, 0.4, 0.3);                           // shunt resistor
+  const conn = P(Math.min(bx * 0.7, 1.7), 0.1, 0.13, white, 0, 0.42);  // long sense-wire connector at the front edge
+  P(0.22, 0.1, 0.14, white, -0.42, -0.4);                           // data connector at the back
+  const led = mk(new THREE.SphereGeometry(0.035, 12, 8), glowMat, (0.45) * bx, 0.07, -0.4 * bz, board);
+  const rowCenters = rows === 1 ? [0] : [rowZ(0), rowZ(1)];
+  rowCenters.forEach(zc => [-1, 1].forEach(sx => {
+    mk(new THREE.CylinderGeometry(0.045, 0.045, BY - CAP_TOP - 0.03, 12), steel, bxc + sx * (bx / 2 - 0.14), (BY + CAP_TOP) / 2 - 0.0, zc, gBMS);
+  }));
+  // sense wires: one per cell junction, from the connector to the busbars
+  const wireCols = [0xff4d4f, 0xff9f1a, 0xf1d02f, 0x4cd964, 0x2aa8ff, 0xa66bff, 0xffffff];
+  const wires = new THREE.Group(); gBMS.add(wires);
+  const nodes = [packNeg].concat(cells.map(c => c.pos));
+  const cw = Math.min(bx * 0.7, 1.7) * 0.9;
+  nodes.forEach((p, i) => {
+    const sx = bxc + (nodes.length === 1 ? 0 : (i / (nodes.length - 1) - 0.5) * cw), sz = bz * 0.42 + 0.0;
+    const A = new THREE.Vector3(sx, BY + 0.1, sz), B = new THREE.Vector3(p.x, BAR_Y + 0.06, p.z);
+    const C = new THREE.Vector3((A.x + B.x) / 2, Math.max(A.y, B.y) + 0.12, Math.max(A.z, B.z) + 0.1 + (i % 3) * 0.05);
+    const pts = new THREE.QuadraticBezierCurve3(A, C, B).getPoints(18);
+    const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: wireCols[i % wireCols.length] }));
+    l.material.userData.own = true; wires.add(l);
+  });
+
+  /* --- cooling: cold plate + coolant pipe loop (inlet and outlet on the left end) --- */
+  mk(new THREE.BoxGeometry(Lc + 0.12, 0.05, innerD + 0.12), polished, 0, 0.025, 0, gCool);
+  const zp = innerD / 2 + 0.17, py = 0.1, Xr = x0 + Lc + 0.18;
+  const pipe = filletPath([new THREE.Vector3(-Lh / 2 - 0.3, py, zp), new THREE.Vector3(Xr, py, zp), new THREE.Vector3(Xr, py, -zp), new THREE.Vector3(-Lh / 2 - 0.3, py, -zp)], 0.2);
+  const fluidCv = document.createElement("canvas"); fluidCv.width = 256; fluidCv.height = 8;
+  const fluidTex = new THREE.CanvasTexture(fluidCv); fluidTex.encoding = THREE.sRGBEncoding;
+  const pipeMat = new THREE.MeshStandardMaterial({ map: fluidTex, emissiveMap: fluidTex, emissive: 0xffffff, emissiveIntensity: 0.55, transparent: true, opacity: 0.62, roughness: 0.15, metalness: 0 }); pipeMat.userData.own = true;
+  mk(new THREE.TubeGeometry(pipe, 320, 0.075, 16, false), pipeMat, 0, 0, 0, gCool);
+  const coolN = 70, coolGeo = new THREE.BufferGeometry(); coolGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(coolN * 3), 3));
+  const coolMat = new THREE.PointsMaterial({ size: 0.12, map: glowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0xbfeaff }); coolMat.userData.own = true;
+  const coolPts = new THREE.Points(coolGeo, coolMat); coolPts.frustumCulled = false; gCool.add(coolPts);
+  [[zp, 0x2aa8ff], [-zp, 0xff8a3a]].forEach(([z, col]) => {                      // port fittings: blue = in, orange = out
+    mk(new THREE.CylinderGeometry(0.12, 0.12, 0.1, 20), steel, -Lh / 2 - 0.12, py, z, gCool).rotation.z = Math.PI / 2;
+    mk(new THREE.CylinderGeometry(0.095, 0.095, 0.04, 20), new THREE.MeshStandardMaterial({ color: col, roughness: 0.4 }), -Lh / 2 - 0.2, py, z, gCool).rotation.z = Math.PI / 2;
+  });
+
+  /* --- housing: base tray, glass walls, rim frame, solid end plate with the connectors --- */
+  mk(plateGeo(Lh + 0.16, Wh + 0.16, 0.16, 0.1), alu, 0, -0.12, 0, gHouse);
+  mk(frameGeo(Lh + 0.1, Wh + 0.1, 0.14, Lh - 0.06, Wh - 0.06, 0.1), alu, 0, 0, 0, gHouse);
+  mk(frameGeo(Lh + 0.1, Wh + 0.1, 0.14, Lh - 0.06, Wh - 0.06, 0.07), polished, 0, Hw - 0.07, 0, gHouse);
+  [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([sx, sz]) => mk(new THREE.BoxGeometry(0.1, Hw, 0.1), alu, sx * (Lh / 2 + 0.0), Hw / 2, sz * (Wh / 2), gHouse));
+  const gh = Hw - 0.17, gy = 0.1 + gh / 2;
+  [1, -1].forEach(sz => mk(new THREE.PlaneGeometry(Lh, gh), glass, 0, gy, sz * Wh / 2, gHouse));
+  mk(new THREE.PlaneGeometry(Wh, gh), glass, Lh / 2, gy, 0, gHouse).rotation.y = Math.PI / 2;
+  mk(new THREE.BoxGeometry(0.1, Hw - 0.1, Wh), alu, -Lh / 2, (Hw - 0.1) / 2 + 0.05, 0, gHouse);        // solid left end plate
+  for (let x = -Lh / 2 + 0.3; x < Lh / 2 - 0.2; x += 0.62) [1, -1].forEach(sz => mk(new THREE.CylinderGeometry(0.035, 0.035, 0.012, 12), steel, x, Hw + 0.002, sz * (Wh / 2 + 0.02), gHouse));
+  const hvz = Math.min(Wh * 0.2, 0.7), hvY = 0.62;
+  [[hvz, 0xff7a1a], [-hvz, 0xff7a1a]].forEach(([z, c]) => {                               // high-voltage sockets
+    const sock = mk(new THREE.CylinderGeometry(0.2, 0.2, 0.14, 32), new THREE.MeshStandardMaterial({ color: c, metalness: 0.35, roughness: 0.45 }), -Lh / 2 - 0.1, hvY, z, gHouse); sock.rotation.z = Math.PI / 2;
+    const hole = mk(new THREE.CylinderGeometry(0.11, 0.11, 0.16, 24), new THREE.MeshBasicMaterial({ color: 0x050607 }), -Lh / 2 - 0.11, hvY, z, gHouse); hole.rotation.z = Math.PI / 2;
+    const pin = mk(new THREE.CylinderGeometry(0.035, 0.035, 0.14, 12), polished, -Lh / 2 - 0.12, hvY, z, gHouse); pin.rotation.z = Math.PI / 2;
+  });
+  mk(new THREE.BoxGeometry(0.1, 0.2, 0.5), white, -Lh / 2 - 0.1, hvY + 0.02, 0, gHouse);   // signal connector
+  mk(new THREE.BoxGeometry(0.02, 0.06, 0.8), glowMat, -Lh / 2 - 0.06, hvY + 0.33, 0, gHouse);  // status light strip
+
+  /* --- HV cables: from the pack's + and - terminals, around the edge, to the sockets --- */
+  [[packNeg, hvz], [packPos, -hvz]].forEach(([t, sz]) => {
+    const edge = (t.z >= 0 ? 1 : -1) * (innerD / 2 + 0.1);
+    const pts = [new THREE.Vector3(t.x, BAR_Y + 0.05, t.z), new THREE.Vector3(t.x, BAR_Y + 0.4, t.z), new THREE.Vector3(t.x, 1.0, edge)];
+    if (Math.abs(t.x - (-Lh / 2 + 0.5)) > 0.8) pts.push(new THREE.Vector3((t.x + (-Lh / 2 + 0.5)) / 2, 0.96, edge));
+    pts.push(new THREE.Vector3(-Lh / 2 + 0.5, 0.9, edge), new THREE.Vector3(-Lh / 2 + 0.2, hvY + 0.1, (edge + sz) / 2), new THREE.Vector3(-Lh / 2 - 0.02, hvY, sz));
+    mk(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, false, "centripetal"), 120, 0.05, 12, false), cableMat, 0, 0, 0, gBus);
+  });
+
+  /* --- label anchors (little invisible points the text tags point at) --- */
+  const anchor = (g, x, y, z) => { const o = new THREE.Object3D(); o.position.set(x, y, z); g.add(o); return o; };
+  const frontRow = rows === 1 ? 0 : 1, midFront = cells.filter(c => c.row === frontRow)[Math.floor(cells.filter(c => c.row === frontRow).length / 2)];
+  const barMid = bars[Math.min(bars.length - 1, Math.floor(bars.length * 0.7))];
+  const anchors = {
+    bms: anchor(gBMS, bxc, BY + 0.15, 0), bus: anchor(gBus, barMid.position.x, BAR_Y + 0.05, barMid.position.z),
+    cells: anchor(gCells, midFront.x, 0.55, midFront.z + Dc / 2), hv: anchor(gHouse, -Lh / 2 - 0.2, hvY, -hvz),
+    sep: anchor(gSep, x0 + pitch * (Math.min(perRow, 4)), H + 0.1, rowZ(frontRow) + Dc / 2 * 0.2),
+    cool: anchor(gCool, x0 + Lc - 0.5, py, zp), house: anchor(gHouse, Lh / 2 - 0.25, 0.05, Wh / 2),
+  };
+  built = { root, n, cells, mats, beacons, gHouse, gCool, gCells, gSep, gBus, gBMS, wires, flow, cum, flowLen, nFlow, flowGeo, flowMat, flowPts, pipe, coolN, coolGeo, coolMat, fluidCv, fluidTex, pipeMat, anchors, led,
+            Lh, Wh, rows, perRow, phase: 0, phaseC: 0, tfDrawn: -1, Dc };
+  fitView(Lh, Wh);
+}
+
+// ---------- floor + soft shadow ----------
+const floor = new THREE.Mesh(new THREE.CircleGeometry(7, 64), new THREE.MeshBasicMaterial({ color: C(0x0f1419), toneMapped: false }));
+floor.rotation.x = -Math.PI / 2; floor.position.y = -0.66; scene.add(floor);
+const sh = document.createElement("canvas"); sh.width = sh.height = 128;
+const sg = sh.getContext("2d").createRadialGradient(64, 64, 6, 64, 64, 64); sg.addColorStop(0, "rgba(0,0,0,.75)"); sg.addColorStop(1, "rgba(0,0,0,0)");
+sh.getContext("2d").fillStyle = sg; sh.getContext("2d").fillRect(0, 0, 128, 128);
+const shadow = new THREE.Mesh(new THREE.PlaneGeometry(10, 5.5), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(sh), transparent: true, depthWrite: false }));
+shadow.rotation.x = -Math.PI / 2; shadow.position.y = -0.65; scene.add(shadow);
+const glow = new THREE.PointLight(0x2ecc71, 0.9, 12); glow.position.set(0, 2.5, 2.5); scene.add(glow);
+
+/* ==================================================================
+   Camera: drag = turn / tilt, wheel = zoom (the battery itself stays still)
+   ================================================================== */
+const view = { theta: 0.62, phi: 0.5, R: 10, R0: 10, ty: 0.25 };
+function fitView(Lh, Wh) { view.R0 = Math.max(Lh * 1.5, Wh * 2.8, 8.2); view.R = view.R0; }
+function placeCam(dt) {
+  if (view.go) { const k = Math.min(1, (dt || 0.016) * 6), g = view.go; let d = g.theta - view.theta; d = Math.atan2(Math.sin(d), Math.cos(d));
+    view.theta += d * k; view.phi += (g.phi - view.phi) * k; view.R += (g.R - view.R) * k;
+    if (Math.abs(d) + Math.abs(g.phi - view.phi) < 0.003) view.go = null; }
+  const c = Math.cos(view.phi);
+  cam.position.set(view.R * c * Math.sin(view.theta), view.ty + view.R * Math.sin(view.phi), view.R * c * Math.cos(view.theta));
+  cam.lookAt(0, view.ty, 0);
+}
+let drag = false, px = 0, py0 = 0;
+const cv = rend.domElement;
+cv.addEventListener("pointerdown", e => { drag = true; px = e.clientX; py0 = e.clientY; try { cv.setPointerCapture(e.pointerId); } catch (_) {} });
+addEventListener("pointerup", () => drag = false);
+addEventListener("pointermove", e => { if (!drag) return; view.theta -= (e.clientX - px) * 0.008; view.phi = clamp(view.phi + (e.clientY - py0) * 0.006, -1.5, 1.5); view.go = null; px = e.clientX; py0 = e.clientY; });
+cv.addEventListener("wheel", e => { e.preventDefault(); view.R = clamp(view.R * (e.deltaY > 0 ? 1.06 : 0.94), view.R0 * 0.4, view.R0 * 1.8); }, { passive: false });
+
+/* ==================================================================
+   Buttons (view switches) + text tags that point at the parts
+   ================================================================== */
+const ui = { mode: "cut", exploded: false, labels: true, flow: true, ex: 0 };
+function setBtn(id, on) { $(id).className = on ? "on" : ""; }
+$("m_cut").onclick = () => { ui.mode = "cut"; setBtn("m_cut", 1); setBtn("m_sealed", 0); };
+$("m_sealed").onclick = () => { ui.mode = "sealed"; setBtn("m_cut", 0); setBtn("m_sealed", 1); };
+$("m_exp").onclick = () => { ui.exploded = !ui.exploded; setBtn("m_exp", ui.exploded); if (ui.exploded) { ui.mode = "cut"; setBtn("m_cut", 1); setBtn("m_sealed", 0); } };
+$("m_lab").onclick = () => { ui.labels = !ui.labels; setBtn("m_lab", ui.labels); };
+$("m_flow").onclick = () => { ui.flow = !ui.flow; setBtn("m_flow", ui.flow); };
+const PRESETS = { v_iso: [0.62, 0.5], v_top: [0, 1.5], v_bot: [0, -1.5], v_front: [0, 0.04], v_side: [-Math.PI / 2, 0.04] };
+for (const id in PRESETS) $(id).onclick = () => { view.go = { theta: PRESETS[id][0], phi: PRESETS[id][1], R: view.R0 * (id === "v_top" || id === "v_bot" ? 1.05 : 1) }; };
+$("m_reset").onclick = () => $("v_iso").click();
+
+const TAGS = [
+  { id: "bms", t: "BMS", s: "Battery Management System", off: [-150, -120] },
+  { id: "bus", t: "Busbars", s: "Current flow", off: [210, -120] },
+  { id: "cells", t: "Battery Cells", s: "Li-ion cells", off: [250, 20] },
+  { id: "hv", t: "High-Voltage Output", s: "", off: [-190, 70] },
+  { id: "sep", t: "Separator", s: "Insulation layer", off: [60, 150] },
+  { id: "cool", t: "Cooling System", s: "Coolant flow", off: [-40, 200] },
+  { id: "house", t: "Battery Pack Housing", s: "Aluminium frame", off: [190, 120] },
+];
+const tagEls = {}, leadEls = {};
+TAGS.forEach(tg => {
+  const d = document.createElement("div"); d.className = "tag"; d.innerHTML = `<b>${tg.t}</b><small>${tg.s}</small>`; $("tags").appendChild(d); tagEls[tg.id] = d;
+  const ln = document.createElementNS("http://www.w3.org/2000/svg", "line"), dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+  ln.setAttribute("stroke", "#3da0ff"); ln.setAttribute("stroke-width", "1.5"); dot.setAttribute("r", "4"); dot.setAttribute("fill", "#fff"); dot.setAttribute("stroke", "#3da0ff");
+  $("leads").appendChild(ln); $("leads").appendChild(dot); leadEls[tg.id] = [ln, dot];
+});
+const subCache = {};
+function setSub(id, txt) { if (subCache[id] !== txt) { subCache[id] = txt; tagEls[id].lastChild.textContent = txt; } }
+const _v = new THREE.Vector3();
+function placeTags(visible) {
+  const W = innerWidth, Hh = innerHeight;
+  TAGS.forEach(tg => {
+    const el = tagEls[tg.id], [ln, dot] = leadEls[tg.id];
+    el.style.display = ln.style.display = dot.style.display = visible ? "" : "none";
+    if (!visible || !built) return;
+    built.anchors[tg.id].getWorldPosition(_v); _v.project(cam);
+    const sx = (_v.x * 0.5 + 0.5) * W, sy = (-_v.y * 0.5 + 0.5) * Hh;
+    const k = Math.min(1, W / 1300);
+    const lx = clamp(sx + tg.off[0] * k, 110, W - 110), ly = clamp(sy + tg.off[1] * k, 70, Hh - 130);
+    el.style.left = lx + "px"; el.style.top = ly + "px";
+    ln.setAttribute("x1", sx); ln.setAttribute("y1", sy); ln.setAttribute("x2", lx); ln.setAttribute("y2", ly);
+    dot.setAttribute("cx", sx); dot.setAttribute("cy", sy);
+  });
+}
+
+/* ==================================================================
+   Live state -> colours, flow speed, labels
+   ================================================================== */
+const COL = { blue: C(0x1f5cff), hot: C(0xff8a1f), dead: C(0x3b4a66), red: C(0xff2d2d), tmp: new THREE.Color(), flowOk: C(0xffb347), flowBad: C(0xff5a4f), flowOff: C(0x6b7785) };
+const GREEN = new THREE.Color(0x2ecc71), RED = new THREE.Color(0xff4d4f), GREY = new THREE.Color(0x6b7785);
+function seriesFromData(D) { const L = D.limits || {}; if (D.series) return D.series; if (L.v_max && L.cell_max) return Math.round(L.v_max / L.cell_max); return null; }
+function drawFluid(b, tf, off) {
+  const g = b.fluidCv.getContext("2d"), gr = g.createLinearGradient(0, 0, 256, 0);
+  const warm = off ? "rgb(90,110,130)" : `rgb(${Math.round(lerp(42, 255, tf))},${Math.round(lerp(168, 110, tf))},${Math.round(lerp(255, 30, tf))})`;
+  gr.addColorStop(0, off ? "rgb(80,100,120)" : "rgb(42,168,255)"); gr.addColorStop(1, warm);
+  g.fillStyle = gr; g.fillRect(0, 0, 256, 8); b.fluidTex.needsUpdate = true;
+}
+function sampleFlow(b, d, out) {                                    // point at distance d along the series current path
+  const cum = b.cum; let lo = 0, hi = cum.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cum[m] <= d) lo = m; else hi = m; }
+  const f = (d - cum[lo]) / Math.max(1e-6, cum[hi] - cum[lo]), a = b.flow[lo], c = b.flow[hi];
+  out[0] = lerp(a.x, c.x, f); out[1] = lerp(a.y, c.y, f); out[2] = lerp(a.z, c.z, f);
+}
+const _p = new THREE.Vector3(), tmpArr = [0, 0, 0];
+const clock = new THREE.Clock();
+const EXPLODE = { gHouse: -0.9, gCool: -0.45, gCells: 0, gSep: 0.3, gBus: 0.75, gBMS: 1.4 };
+const fmt = (x, d = 1) => (x === undefined || x === null || isNaN(x)) ? "—" : (+x).toFixed(d);
+
+(function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.1), time = clock.elapsedTime;
+  const D = window.PACK_DATA || {}, L = D.limits || {};
+  const off = (typeof offline !== "undefined") && offline, bad = status === "ABNORMAL";
+  const word = bad ? "ABNORMAL" : (off ? "OFFLINE" : "NORMAL");
+  const lk = word + "|" + (D.info ? D.info.vehicle_id + D.info.capacity_kwh : "");
+  if (lk !== lastLabel) {
+    lastLabel = lk;
+    const col = bad ? RED : (off ? GREY : GREEN);
+    glowMat.color.copy(col); glow.color.copy(col); glow.intensity = bad ? 1.6 : (off ? 0.2 : 0.9);
+    drawLabel(word, bad ? "#ff4d4f" : (off ? "#8b98a5" : "#2ecc71"));
+  }
+  const n = seriesFromData(D) || curN || 13;
+  if (n !== curN) { curN = n; build(n); }
+  const b = built;
+
+  // view mode
+  const cutOn = ui.mode === "cut";
+  cut.visible = cutOn; sealed.visible = !cutOn;
+  ui.ex += ((ui.exploded && cutOn ? 1 : 0) - ui.ex) * Math.min(1, dt * 5);
+  for (const k in EXPLODE) b[k].position.y = EXPLODE[k] * ui.ex;
+  b.wires.visible = ui.ex < 0.15;
+  const fy = cutOn ? -0.66 + EXPLODE.gHouse * ui.ex : -0.66;
+  floor.position.y = fy; shadow.position.y = fy + 0.01; shadow.scale.set((cutOn ? b.Lh / 5.2 : 1) * 1.05, (cutOn ? b.Wh / 2.4 : 1) * 1.05, 1);
+
+  // temperature -> heat tint, coolant colour; cell state
+  const T = D.temperature, tmax = L.t_max || 55, tf = (T === undefined || off) ? 0 : clamp((T - 28) / (tmax - 28), 0, 1);
+  if (Math.abs(tf - b.tfDrawn) > 0.02 || b.offDrawn !== off) { b.tfDrawn = tf; b.offDrawn = off; drawFluid(b, tf, off); }
+  const heat = (T === undefined || off) ? 0 : clamp((T - 38) / Math.max(5, tmax - 38), 0, 1), pulse = 0.5 + 0.5 * Math.sin(time * 6), cv_ = D.cells, haveCells = cv_ && cv_.length === b.n;
+  let mean = 0; if (haveCells) mean = cv_.reduce((a, c) => a + c, 0) / cv_.length;
+  const cmin = L.cell_min || 3.0, cmax = L.cell_max || 4.25, gap = L.cell_gap || 0.1;
+  // the weakest cell (lowest voltage, else the middle one) is the hot spot; it goes red as the pack heats up
+  let hot = Math.floor(b.n / 2); if (haveCells) { let lo = 1e9; cv_.forEach((v, i) => { if (v < lo) { lo = v; hot = i; } }); }
+  b.hot = hot;
+  b.mats.forEach((m, i) => {
+    const near = Math.max(0, 1 - Math.abs(i - hot) / 3), ch = i === hot ? heat : heat * 0.35 * near;     // neighbours warm a little
+    COL.tmp.copy(off ? COL.dead : COL.blue).lerp(COL.hot, ch * 0.6).lerp(COL.red, i === hot ? Math.pow(ch, 0.8) : 0); m.color.copy(COL.tmp);
+    if (i === hot && ch > 0.15 && !off) m.emissive.copy(COL.red).multiplyScalar(0.55 * ch * (0.7 + 0.3 * pulse));
+    let flagged = false;
+    if (haveCells && !off) { const v = cv_[i]; flagged = v < cmin || v > cmax || Math.abs(v - mean) > gap * 0.8; }
+    if (flagged && !(i === hot && ch > 0.15)) { m.color.lerp(COL.red, 0.65); m.emissive.copy(COL.red).multiplyScalar(0.25 + 0.3 * pulse); }
+    else if (bad && !haveCells && i !== hot) m.emissive.copy(COL.red).multiplyScalar(0.06 + 0.1 * pulse);
+    else if (!(i === hot && ch > 0.15 && !off)) m.emissive.setRGB(0, 0, 0);
+    if (i === hot && ch > 0.5 && !off) flagged = true;
+    m.userData.flag = flagged; b.beacons[i].visible = flagged; if (flagged) { const sc = 0.26 + 0.07 * pulse; b.beacons[i].scale.set(sc, sc, 1); }
+  });
+  b.flowMat.color.copy(bad ? COL.flowBad : (off ? COL.flowOff : COL.flowOk)); b.flowMat.opacity = off ? 0.35 : 1;
+  b.coolMat.opacity = off ? 0.3 : 1;
+
+  // flowing particles: current along busbars (reverses while charging), coolant along the pipe
+  const I = D.current || 0, frac = clamp(Math.abs(I) / (L.i_max || 60), 0, 1.5);
+  if (ui.flow && !off) { b.phase += (I < 0 ? -1 : 1) * (0.3 + 1.6 * frac) * dt; b.phaseC += (0.05 + 0.18 * tf) * dt * (bad ? 1.6 : 1); }
+  const fa = b.flowGeo.attributes.position, sp = b.flowLen / b.nFlow;
+  for (let i = 0; i < b.nFlow; i++) {
+    let d = (b.phase + i * sp) % b.flowLen; if (d < 0) d += b.flowLen;
+    sampleFlow(b, d, tmpArr); fa.setXYZ(i, tmpArr[0], tmpArr[1], tmpArr[2]);
+  }
+  fa.needsUpdate = true;
+  const ca = b.coolGeo.attributes.position;
+  for (let i = 0; i < b.coolN; i++) { let u = (b.phaseC + i / b.coolN) % 1; if (u < 0) u += 1; b.pipe.getPointAt(u, _p); ca.setXYZ(i, _p.x, _p.y, _p.z); }
+  ca.needsUpdate = true;
+
+  // tag texts (live numbers)
+  const nomV = D.voltage;
+  const flagged = b.mats.filter(m => m.userData.flag).length;
+  setSub("bms", off ? "Offline" : (bad ? "⚠ ALERT" : "Monitoring · " + b.n + "S"));
+  setSub("bus", D.current === undefined ? "Current flow" : `${fmt(I)} A · ${I < 0 ? "charging" : "discharging"}`);
+  setSub("cells", D.voltage === undefined ? `${b.n} cells in series` : `${b.n}S · ${fmt(nomV)} V` + (flagged ? ` · cell ${b.mats.findIndex(m => m.userData.flag) + 1} flagged` : "") + (D.soc != null ? ` · ${fmt(D.soc, 0)}%` : ""));
+  setSub("hv", D.voltage === undefined ? "Pack + / −" : `${fmt(nomV)} V · ${fmt(I)} A`);
+  setSub("cool", T === undefined ? "Coolant flow" : `Coolant flow · ${fmt(T)} °C`);
+
+  placeCam(dt); scene.updateMatrixWorld();
+  const below = view.phi < -0.05; floor.visible = shadow.visible = !below && view.phi < 1.2; if (below) b.beacons.forEach(x => x.visible = false);
+  rend.render(scene, cam);
+  placeTags(cutOn && ui.labels && !below);
+})();
+onresize = () => { cam.aspect = innerWidth / innerHeight; cam.updateProjectionMatrix(); rend.setSize(innerWidth, innerHeight); };
+</script></body></html>
